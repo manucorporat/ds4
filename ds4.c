@@ -47809,6 +47809,12 @@ typedef struct {
      * mapped by the graph itself before ds4_gpu_wrap_model_range sees it.
      * Mirrors ds4_glm_gpu_graph::ssd_streaming. */
     bool ssd_streaming;
+
+    /* Set while the one-shot static decode window -- token embedding, every
+     * layer's non-expert tensors, and the output head, ~4 GiB in total -- is
+     * the currently installed model map. Prefill and any per-layer window
+     * clear it. See laguna_graph_stream_map_decode_static. */
+    bool streaming_static_decode_map_current;
 } ds4_laguna_gpu_graph;
 
 static void laguna_graph_free(ds4_laguna_gpu_graph *g) {
@@ -49135,9 +49141,7 @@ static bool dflash_graph_draft_block(
  * taking the address-table path, and the cost of being wrong there is an abort
  * mid-prompt rather than a slow first token.
  */
-static bool laguna_graph_stream_close_commands(void) {
-    return !ds4_gpu_commands_active() || ds4_gpu_end_commands() != 0;
-}
+static bool laguna_graph_stream_close_commands(void);
 
 static bool laguna_graph_stream_open_commands(void) {
     return ds4_gpu_commands_active() || ds4_gpu_begin_commands() != 0;
@@ -49148,13 +49152,142 @@ static bool laguna_graph_stream_map_trace_enabled(void) {
     return env && env[0] && strcmp(env, "0") != 0;
 }
 
+/*
+ * Window installs are the other half of the streaming cost -- the expert cache
+ * has its own timing summary, this does not. Accounted separately for token
+ * (embedding), layer and output windows, and split by whether the install
+ * actually rebuilt the model views or hit the "already covered" fast path in
+ * ds4_gpu_set_model_map_spans. Enabled by DS4_LAGUNA_STREAMING_MAP_PROFILE.
+ */
+typedef struct {
+    uint64_t calls;
+    double   total_ms;
+} laguna_stream_map_stat;
+
+static laguna_stream_map_stat g_laguna_map_token;
+static laguna_stream_map_stat g_laguna_map_static;
+static laguna_stream_map_stat g_laguna_map_layer_decode;
+static laguna_stream_map_stat g_laguna_map_layer_full;
+static laguna_stream_map_stat g_laguna_map_output;
+static laguna_stream_map_stat g_laguna_map_close;
+static int g_laguna_map_profile_registered;
+
+static bool laguna_graph_stream_map_profile_enabled(void) {
+    const char *env = getenv("DS4_LAGUNA_STREAMING_MAP_PROFILE");
+    return env && env[0] && strcmp(env, "0") != 0;
+}
+
+static void laguna_graph_stream_map_report(void) {
+    const laguna_stream_map_stat *rows[] = {
+        &g_laguna_map_token, &g_laguna_map_static, &g_laguna_map_layer_decode,
+        &g_laguna_map_layer_full, &g_laguna_map_output, &g_laguna_map_close,
+    };
+    static const char *names[] = {
+        "token", "static-decode", "layer-decode", "layer-full", "output",
+        "close-commands",
+    };
+    double total = 0.0;
+    for (uint32_t i = 0; i < 6u; i++) total += rows[i]->total_ms;
+    fprintf(stderr, "ds4: Laguna SSD model-map profile total=%.1f ms\n", total);
+    for (uint32_t i = 0; i < 6u; i++) {
+        if (rows[i]->calls == 0) continue;
+        fprintf(stderr,
+                "ds4:   %-14s calls=%llu total=%.1f ms avg=%.3f ms\n",
+                names[i],
+                (unsigned long long)rows[i]->calls,
+                rows[i]->total_ms,
+                rows[i]->total_ms / (double)rows[i]->calls);
+    }
+}
+
+static void laguna_graph_stream_map_note(laguna_stream_map_stat *stat,
+                                         double                  t0) {
+    if (!laguna_graph_stream_map_profile_enabled()) return;
+    if (!g_laguna_map_profile_registered) {
+        g_laguna_map_profile_registered = 1;
+        atexit(laguna_graph_stream_map_report);
+    }
+    stat->calls++;
+    stat->total_ms += (now_sec() - t0) * 1000.0;
+}
+
+static bool laguna_graph_stream_close_commands(void) {
+    if (!ds4_gpu_commands_active()) return true;
+    const double t0 = now_sec();
+    const bool ok = ds4_gpu_end_commands() != 0;
+    laguna_graph_stream_map_note(&g_laguna_map_close, t0);
+    return ok;
+}
+
+/*
+ * The one-shot decode window.
+ *
+ * Windowing per layer costs a GPU pipeline drain per layer per token, because
+ * installing a window destroys the MTLBuffers the open command buffer holds.
+ * Measured at 3.97 ms x 47 layers, that alone is 187 ms/token -- more than the
+ * disk reads it exists to enable.
+ *
+ * But the routed experts are the only reason the map has to move: they are
+ * 37 GiB and cannot all be mapped. Everything else -- token embedding, all 48
+ * layers of attention and norms and shared experts, the output head -- is
+ * about 4 GiB, which the streaming cache budget already assumes is resident
+ * (see the "non-routed weights" line in the auto cache plan). Map all of it
+ * once and decode needs no window changes at all.
+ *
+ * This is what makes streaming decode viable rather than merely correct.
+ * GLM reached the same conclusion; metal_graph_stream_map_decode_static_all
+ * and the span builder underneath are already arch-neutral.
+ */
+static bool laguna_graph_stream_map_decode_static(
+        ds4_laguna_gpu_graph *g,
+        const ds4_model      *model,
+        const ds4_weights    *weights) {
+    if (!g || !g->ssd_streaming) return true;
+    if (g->streaming_static_decode_map_current) return true;
+    if (!laguna_graph_stream_close_commands()) return false;
+    const double t0 = now_sec();
+    const bool ok = metal_graph_stream_map_decode_static_all(model, weights);
+    laguna_graph_stream_map_note(&g_laguna_map_static, t0);
+    if (ok) g->streaming_static_decode_map_current = true;
+    return ok;
+}
+
+static bool laguna_graph_stream_static_decode_map_enabled(
+        const ds4_laguna_gpu_graph *g,
+        const ds4_weights          *weights) {
+    if (!g || !g->ssd_streaming || !weights || !weights->token_embd) {
+        return false;
+    }
+    if (getenv("DS4_LAGUNA_DISABLE_STREAMING_STATIC_DECODE_MAP") != NULL) {
+        return false;
+    }
+    /*
+     * Only worth it if the experts really are excluded from the static
+     * window. A layer whose experts must stay mapped would drag its whole
+     * 793 MiB expert block in, and 47 of those do not fit.
+     */
+    for (uint32_t il = 0; il < (uint32_t)DS4_N_LAYER; il++) {
+        const ds4_layer_weights *l = &weights->layer[il];
+        if (!l->ffn_gate_exps) continue;
+        if (!weights_streaming_layer_experts_uniform(weights, il) ||
+            !laguna_stream_decode_experts_are_streamed(weights, l, il)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool laguna_graph_stream_map_token(
         ds4_laguna_gpu_graph *g,
         const ds4_model      *model,
         const ds4_weights    *weights) {
     if (!g || !g->ssd_streaming) return true;
     if (!laguna_graph_stream_close_commands()) return false;
-    return metal_graph_stream_map_token(model, weights);
+    g->streaming_static_decode_map_current = false;
+    const double t0 = now_sec();
+    const bool ok = metal_graph_stream_map_token(model, weights);
+    laguna_graph_stream_map_note(&g_laguna_map_token, t0);
+    return ok;
 }
 
 /*
@@ -49182,9 +49315,16 @@ static bool laguna_graph_stream_map_layer(
                 il,
                 experts_cached ? "decode-expert-cache" : "full-layer");
     }
-    return experts_cached ?
+    g->streaming_static_decode_map_current = false;
+    const double t0 = now_sec();
+    const bool ok = experts_cached ?
         metal_graph_stream_map_layer_decode(model, weights, il) :
         metal_graph_stream_map_layer(model, weights, il);
+    laguna_graph_stream_map_note(experts_cached ?
+                                     &g_laguna_map_layer_decode :
+                                     &g_laguna_map_layer_full,
+                                 t0);
+    return ok;
 }
 
 static bool laguna_graph_stream_map_output(
@@ -49193,7 +49333,11 @@ static bool laguna_graph_stream_map_output(
         const ds4_weights    *weights) {
     if (!g || !g->ssd_streaming) return true;
     if (!laguna_graph_stream_close_commands()) return false;
-    return metal_graph_stream_map_output(model, weights);
+    g->streaming_static_decode_map_current = false;
+    const double t0 = now_sec();
+    const bool ok = metal_graph_stream_map_output(model, weights);
+    laguna_graph_stream_map_note(&g_laguna_map_output, t0);
+    return ok;
 }
 
 static bool laguna_graph_forward_token(
@@ -49209,7 +49353,11 @@ static bool laguna_graph_forward_token(
         return false;
     }
 
-    bool ok = laguna_graph_stream_map_token(g, model, weights);
+    const bool static_decode_map =
+        laguna_graph_stream_static_decode_map_enabled(g, weights);
+    bool ok = static_decode_map ?
+        laguna_graph_stream_map_decode_static(g, model, weights) :
+        laguna_graph_stream_map_token(g, model, weights);
     if (ok) ok = laguna_graph_stream_open_commands();
     if (ok) {
         ok = ds4_gpu_embed_token_quant_tensor(g->cur,
@@ -49223,7 +49371,7 @@ static bool laguna_graph_forward_token(
     }
 
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
-        if (g->ssd_streaming) {
+        if (g->ssd_streaming && !static_decode_map) {
             ok = laguna_graph_stream_map_layer(g, model, weights, il, true) &&
                  laguna_graph_stream_open_commands();
             if (!ok) {
@@ -49637,7 +49785,7 @@ static bool laguna_graph_forward_token(
     if (ok) {
         ok = laguna_graph_capture_feature(capture, g->cur, DS4_N_LAYER);
     }
-    if (ok && logits_out && g->ssd_streaming) {
+    if (ok && logits_out && g->ssd_streaming && !static_decode_map) {
         ok = laguna_graph_stream_map_output(g, model, weights) &&
              laguna_graph_stream_open_commands();
         if (!ok) {
