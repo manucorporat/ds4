@@ -6605,11 +6605,29 @@ static bool glm_stream_resident_decode_layer_enabled(
            il - DS4_N_LEADING_DENSE < g_glm_streaming_full_resident_layers;
 }
 
-static bool glm_stream_expert_cache_addr_layout_supported(
+/*
+ * Whether one layer's routed experts can be served by the streaming expert
+ * cache's address-table path, judged from the weights alone.
+ *
+ * This is the host-side mirror of the `use_stream_expert_addr_table` gate in
+ * ds4_gpu_glm_routed_moe_one_tensor. The two must agree: the per-layer model
+ * map omits the routed expert tensors exactly when this returns true, so if
+ * this says yes and the Metal gate says no, the dispatch aborts with "model
+ * range is not covered by mapped model views". Erring the other way merely
+ * maps more than necessary.
+ *
+ * Despite the historical glm_ neighbours, nothing below is GLM-specific -- it
+ * reads types, offsets and shape constants. The family whitelist exists
+ * because only the GLM-DSA and Laguna graphs install per-layer model map
+ * windows at all; a family without that windowing must never have its expert
+ * tensors dropped from the map.
+ */
+static bool stream_expert_cache_addr_layout_supported(
         const ds4_weights       *w,
         const ds4_layer_weights *l,
         uint32_t                 il) {
-    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM_DSA ||
+    if ((DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM_DSA &&
+         DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_LAGUNA) ||
         !w ||
         !l ||
         il >= DS4_N_LAYER ||
@@ -6640,7 +6658,7 @@ static DS4_MAYBE_UNUSED bool glm_stream_expert_cache_addr_supported(
         const ds4_weights       *w,
         const ds4_layer_weights *l,
         uint32_t                 il) {
-    if (!glm_stream_expert_cache_addr_layout_supported(w, l, il)) {
+    if (!stream_expert_cache_addr_layout_supported(w, l, il)) {
         return false;
     }
 
@@ -6702,8 +6720,32 @@ static bool glm_stream_decode_experts_are_streamed(
         const ds4_layer_weights *l,
         uint32_t                 il) {
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM_DSA) return false;
-    return glm_stream_expert_cache_addr_layout_supported(w, l, il) ||
+    return stream_expert_cache_addr_layout_supported(w, l, il) ||
            glm_stream_selected_expert_cache_supported(l, il);
+}
+
+/*
+ * The Laguna equivalent. Two things differ from GLM.
+ *
+ * There is no IQ2 selected-views path on this graph, so the address table is
+ * the only way routed experts reach the GPU without being mapped.
+ *
+ * And the legacy Q4_K shared-expert recipe co-dispatches routed and shared
+ * work through ds4_gpu_laguna_routed_shared_moe_one_tensor, which has no
+ * streaming branch whatsoever -- it always reads routed experts through the
+ * mapped model. Layers on that recipe must keep their expert tensors mapped
+ * no matter how streamable their quantization looks.
+ */
+static DS4_MAYBE_UNUSED bool laguna_stream_decode_experts_are_streamed(
+        const ds4_weights       *w,
+        const ds4_layer_weights *l,
+        uint32_t                 il) {
+    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_LAGUNA) return false;
+    if (l && l->ffn_gate_shexp &&
+        l->ffn_gate_shexp->type == DS4_TENSOR_Q4_K) {
+        return false;
+    }
+    return stream_expert_cache_addr_layout_supported(w, l, il);
 }
 
 /*
@@ -6722,6 +6764,8 @@ static void model_map_span_vec_include_layer_decode(
     if (!weights_streaming_layer_experts_uniform(w, il) ||
         (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA &&
          !glm_stream_decode_experts_are_streamed(w, l, il)) ||
+        (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LAGUNA &&
+         !laguna_stream_decode_experts_are_streamed(w, l, il)) ||
         glm_stream_resident_decode_layer_enabled(l, il)) {
         model_map_span_vec_include_one(spans, l->ffn_gate_exps);
         model_map_span_vec_include_one(spans, l->ffn_up_exps);
@@ -18503,7 +18547,7 @@ static bool metal_graph_stream_prefill_batch_selected_addr_enabled(
         layer->ffn_gate_exps->type == DS4_TENSOR_Q2_K &&
         layer->ffn_up_exps->type == DS4_TENSOR_Q2_K &&
         layer->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
-        glm_stream_expert_cache_addr_layout_supported(weights, layer, routed_il);
+        stream_expert_cache_addr_layout_supported(weights, layer, routed_il);
     if (!selected_iq2 && !selected_q2) return false;
 #else
     if (DS4_N_EXPERT_USED != 6 ||
@@ -39115,7 +39159,7 @@ static bool glm_graph_stream_prefill_expert_addr_supported(
            l->ffn_gate_exps->type == DS4_TENSOR_Q2_K &&
            l->ffn_up_exps->type == DS4_TENSOR_Q2_K &&
            l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
-           glm_stream_expert_cache_addr_layout_supported(weights, l, il);
+           stream_expert_cache_addr_layout_supported(weights, l, il);
 #else
     return glm_stream_expert_cache_addr_supported(weights, l, il);
 #endif
@@ -42031,7 +42075,7 @@ static bool glm_graph_streaming_expert_cache_seed_layer_expected(
     }
     if (glm_stream_resident_decode_layer_enabled(layer, il)) return false;
     return glm_stream_selected_expert_cache_supported(layer, il) ||
-           glm_stream_expert_cache_addr_layout_supported(weights, layer, il);
+           stream_expert_cache_addr_layout_supported(weights, layer, il);
 }
 
 static bool glm_graph_capture_prefill_seed_router_selected(
@@ -49061,6 +49105,97 @@ static bool dflash_graph_draft_block(
     return ok;
 }
 
+/* =========================================================================
+ * Laguna SSD streaming: per-layer model-map windowing.
+ * =========================================================================
+ *
+ * Under --ssd-streaming the engine deliberately installs only the token
+ * embedding into the Metal model views at startup, so that 38 GiB of weights
+ * are never wired at once. Everything else the graph touches has to be mapped
+ * by the graph itself, immediately before it is used, and unmapped implicitly
+ * when the next window replaces it. GLM does this in
+ * glm_graph_stream_map_{token,decode_layer,prefill_layer,output}; the Laguna
+ * graph had no equivalent, which is why every ds4_gpu_wrap_model_range on this
+ * path failed with "model range is not covered by mapped model views".
+ *
+ * Two invariants matter here.
+ *
+ * First, installing a window destroys and rebuilds the MTLBuffers behind the
+ * model views (ds4_gpu_set_model_map_spans -> ds4_gpu_model_views_clear), so it
+ * must never happen while a command buffer still references them. Every map
+ * call below therefore closes the open command buffer first, and the caller
+ * reopens one afterwards. That is also why streaming decode costs one command
+ * buffer per layer rather than one per token.
+ *
+ * Second, mapping too much is slow but correct; mapping too little aborts.
+ * The per-layer window omits the routed expert tensors only when
+ * laguna_stream_decode_experts_are_streamed agrees the expert cache will serve
+ * them, and that predicate is written to mirror the Metal-side gate. Prefill
+ * keeps the full window for now: the batch dispatch has its own conditions for
+ * taking the address-table path, and the cost of being wrong there is an abort
+ * mid-prompt rather than a slow first token.
+ */
+static bool laguna_graph_stream_close_commands(void) {
+    return !ds4_gpu_commands_active() || ds4_gpu_end_commands() != 0;
+}
+
+static bool laguna_graph_stream_open_commands(void) {
+    return ds4_gpu_commands_active() || ds4_gpu_begin_commands() != 0;
+}
+
+static bool laguna_graph_stream_map_trace_enabled(void) {
+    const char *env = getenv("DS4_LAGUNA_STREAMING_MAP_TRACE");
+    return env && env[0] && strcmp(env, "0") != 0;
+}
+
+static bool laguna_graph_stream_map_token(
+        ds4_laguna_gpu_graph *g,
+        const ds4_model      *model,
+        const ds4_weights    *weights) {
+    if (!g || !g->ssd_streaming) return true;
+    if (!laguna_graph_stream_close_commands()) return false;
+    return metal_graph_stream_map_token(model, weights);
+}
+
+/*
+ * Window one layer. `decode` selects the narrow window that drops the routed
+ * expert tensors; prefill passes false and takes the whole layer.
+ */
+static bool laguna_graph_stream_map_layer(
+        ds4_laguna_gpu_graph *g,
+        const ds4_model      *model,
+        const ds4_weights    *weights,
+        uint32_t              il,
+        bool                  decode) {
+    if (!g || !g->ssd_streaming) return true;
+    if (!weights || il >= (uint32_t)DS4_N_LAYER) return false;
+    if (!laguna_graph_stream_close_commands()) return false;
+
+    const bool experts_cached =
+        decode &&
+        laguna_stream_decode_experts_are_streamed(weights,
+                                                  &weights->layer[il],
+                                                  il);
+    if (laguna_graph_stream_map_trace_enabled()) {
+        fprintf(stderr,
+                "ds4: Laguna SSD map layer=%u mode=%s\n",
+                il,
+                experts_cached ? "decode-expert-cache" : "full-layer");
+    }
+    return experts_cached ?
+        metal_graph_stream_map_layer_decode(model, weights, il) :
+        metal_graph_stream_map_layer(model, weights, il);
+}
+
+static bool laguna_graph_stream_map_output(
+        ds4_laguna_gpu_graph *g,
+        const ds4_model      *model,
+        const ds4_weights    *weights) {
+    if (!g || !g->ssd_streaming) return true;
+    if (!laguna_graph_stream_close_commands()) return false;
+    return metal_graph_stream_map_output(model, weights);
+}
+
 static bool laguna_graph_forward_token(
         ds4_laguna_gpu_graph *g,
         const ds4_model      *model,
@@ -49074,7 +49209,8 @@ static bool laguna_graph_forward_token(
         return false;
     }
 
-    bool ok = ds4_gpu_begin_commands() != 0;
+    bool ok = laguna_graph_stream_map_token(g, model, weights);
+    if (ok) ok = laguna_graph_stream_open_commands();
     if (ok) {
         ok = ds4_gpu_embed_token_quant_tensor(g->cur,
                                               model->map,
@@ -49087,6 +49223,16 @@ static bool laguna_graph_forward_token(
     }
 
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
+        if (g->ssd_streaming) {
+            ok = laguna_graph_stream_map_layer(g, model, weights, il, true) &&
+                 laguna_graph_stream_open_commands();
+            if (!ok) {
+                fprintf(stderr,
+                        "ds4: Laguna SSD decode failed to map layer %u\n",
+                        il);
+                break;
+            }
+        }
         const ds4_layer_weights *l = &weights->layer[il];
         const uint32_t n_head = ds4_layer_head_count(il);
         const uint32_t q_dim = n_head * DS4_N_HEAD_DIM;
@@ -49455,6 +49601,14 @@ static bool laguna_graph_forward_token(
     if (ok) {
         ok = laguna_graph_capture_feature(capture, g->cur, DS4_N_LAYER);
     }
+    if (ok && logits_out && g->ssd_streaming) {
+        ok = laguna_graph_stream_map_output(g, model, weights) &&
+             laguna_graph_stream_open_commands();
+        if (!ok) {
+            fprintf(stderr,
+                    "ds4: Laguna SSD decode failed to map the output head\n");
+        }
+    }
     if (ok && logits_out) {
         ok = ds4_gpu_rms_norm_weight_tensor(g->output_norm,
                                              g->cur,
@@ -49682,10 +49836,23 @@ static bool laguna_graph_forward_batch(
      * lower-overhead single-command path. */
     const bool live_progress = display_progress != NULL && n_tokens >= 32u;
     const bool exact_q8_rows = row_argmax_out != NULL;
-    if (gpu_draft_tokens) {
-        ok = gpu_draft_pipeline_ready;
-    } else {
-        ok = ds4_gpu_begin_commands() != 0;
+    /*
+     * Under SSD streaming only the token embedding is mapped at startup, so
+     * window it in before any command buffer exists -- installing a window
+     * destroys the buffers an open one still holds. Non-streaming runs return
+     * from the map immediately and keep the original behaviour.
+     *
+     * Streaming and the GPU draft pipeline never interleave here: support
+     * models are refused under --ssd-streaming, so gpu_draft_tokens is always
+     * zero when g->ssd_streaming is set.
+     */
+    ok = laguna_graph_stream_map_token(g, model, weights);
+    if (ok) {
+        if (gpu_draft_tokens) {
+            ok = gpu_draft_pipeline_ready;
+        } else {
+            ok = laguna_graph_stream_open_commands();
+        }
     }
     if (ok) {
         ok = ds4_gpu_embed_tokens_quant_tensor(g->cur,
@@ -49702,6 +49869,12 @@ static bool laguna_graph_forward_batch(
     uint32_t completed_layers = 0;
     const char *failed_stage = "embedding";
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
+        if (g->ssd_streaming) {
+            failed_stage = "model map window";
+            ok = laguna_graph_stream_map_layer(g, model, weights, il, false) &&
+                 laguna_graph_stream_open_commands();
+            if (!ok) break;
+        }
         const ds4_layer_weights *l = &weights->layer[il];
         const uint32_t n_head = ds4_layer_head_count(il);
         const bool is_swa = ds4_laguna_layer_is_swa(il);
@@ -50172,6 +50345,14 @@ static bool laguna_graph_forward_batch(
     }
 
     ds4_gpu_tensor *last = NULL;
+    if (ok && logits_out && g->ssd_streaming) {
+        ok = laguna_graph_stream_map_output(g, model, weights) &&
+             laguna_graph_stream_open_commands();
+        if (!ok) {
+            fprintf(stderr,
+                    "ds4: Laguna SSD prefill failed to map the output head\n");
+        }
+    }
     if (ok && logits_out) {
         last = ds4_gpu_tensor_view(
                 g->cur,
