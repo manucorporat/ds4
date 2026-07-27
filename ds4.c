@@ -49480,6 +49480,42 @@ static bool laguna_graph_forward_token(
                 routed_expert_row_bytes(l->ffn_up_shexp);
             const uint64_t shared_down_row_bytes =
                 routed_expert_row_bytes(l->ffn_down_shexp);
+
+            /*
+             * Start the SSD read for this layer's selected experts before
+             * encoding anything that depends on them.
+             *
+             * This is not only about overlap. Without a prefetch, the routed
+             * dispatch has to end the command buffer and read router_selected
+             * back from the GPU itself before it can even name the experts it
+             * needs -- a full GPU sync inside the hot path, every layer, every
+             * token. Issuing the load here does that readback once and leaves
+             * the ids where ds4_gpu_glm_stream_selected_prefetch_take will
+             * find them, so the dispatch skips its own sync and the pread
+             * pool is already working by the time it asks.
+             *
+             * begin_selected_load ends the command buffer as part of the
+             * readback, hence the reopen.
+             */
+            if (ok && g->ssd_streaming) {
+                const ds4_gpu_stream_expert_table table =
+                    graph_stream_expert_table_make(model,
+                                                   l,
+                                                   il,
+                                                   gate_expert_bytes,
+                                                   down_expert_bytes);
+                ok = ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
+                        &table,
+                        g->router_selected,
+                        DS4_N_EXPERT_USED) != 0;
+                if (ok) ok = laguna_graph_stream_open_commands();
+                if (!ok) {
+                    fprintf(stderr,
+                            "ds4: Laguna SSD expert prefetch failed at layer %u\n",
+                            il);
+                }
+            }
+
             const ds4_gpu_laguna_moe_desc routed_moe = {
                 .gate_offset = l->ffn_gate_exps->abs_offset,
                 .up_offset = l->ffn_up_exps->abs_offset,
