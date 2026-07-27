@@ -59922,24 +59922,47 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
         /*
-         * Laguna SSD expert streaming is under construction. It is gated
-         * behind DS4_LAGUNA_ENABLE_SSD_STREAMING rather than simply refused,
-         * so the path can be exercised and instrumented before the guard is
-         * lifted for good. Everything reachable through this escape hatch is
-         * expected to be incomplete; do not point it at anything that matters.
+         * SSD expert streaming on Laguna. What works: decode, on the Metal
+         * backend, for a layout whose routed experts are one uniform
+         * quantization the address-table kernels understand (Q2_K or Q4_K).
+         * Refuse the rest rather than fail somewhere less legible.
          */
-        if (e->ssd_streaming &&
-            getenv("DS4_LAGUNA_ENABLE_SSD_STREAMING") == NULL) {
-            fprintf(stderr,
-                    "ds4: --ssd-streaming is not implemented for Laguna S 2.1 yet\n");
-            ds4_engine_close(e);
-            *out = NULL;
-            return 1;
-        }
         if (e->ssd_streaming) {
-            fprintf(stderr,
-                    "ds4: WARNING: Laguna --ssd-streaming is experimental and "
-                    "incomplete (DS4_LAGUNA_ENABLE_SSD_STREAMING is set)\n");
+            if (e->backend != DS4_BACKEND_METAL) {
+                fprintf(stderr,
+                        "ds4: Laguna --ssd-streaming currently requires --metal\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            /*
+             * Speculative decoding drives a second routed-MoE entry point
+             * (laguna_graph_routed_moe_decode_rows) whose streaming path has
+             * never been exercised. Refuse the combination until it has.
+             */
+            if (opt->dflash_path && opt->dflash_path[0]) {
+                fprintf(stderr,
+                        "ds4: Laguna --ssd-streaming cannot yet be combined "
+                        "with --dflash\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            /*
+             * Prefill still maps whole layers, experts included, so it runs at
+             * roughly mmap demand-paging speed. Only decode is streamed. Say
+             * so once rather than let it read as a mystery.
+             */
+            const ds4_layer_weights *probe =
+                &e->weights.layer[DS4_N_LEADING_DENSE];
+            if (probe->ffn_gate_shexp &&
+                probe->ffn_gate_shexp->type == DS4_TENSOR_Q4_K) {
+                fprintf(stderr,
+                        "ds4: note: this layout's shared expert is Q4_K, which "
+                        "co-dispatches routed and shared work and has no "
+                        "streaming path; decode will map whole layers and run "
+                        "well below the streamed rate\n");
+            }
         }
         if (load_slice || opt->distributed.role != DS4_DISTRIBUTED_NONE ||
             opt->tp.role != DS4_TP_NONE || gpu_cfg) {
