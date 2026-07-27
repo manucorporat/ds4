@@ -153,6 +153,15 @@ void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes);
 uint64_t ds4_gpu_recommended_working_set_size(void);
 uint32_t ds4_gpu_stream_expert_cache_configured_count(void);
 uint32_t ds4_gpu_stream_expert_cache_current_count(void);
+/*
+ * Upper bound on top-k routed experts per token, shared by the host graph
+ * builders in ds4.c and the MoE dispatch / streaming expert cache in
+ * ds4_metal.m. GLM-DSA and DeepSeek V4 route top-8; Laguna S 2.1 routes
+ * top-10, so this is sized for the largest consumer and every fanout guard
+ * should compare against it rather than against a literal.
+ */
+#define DS4_GPU_MAX_ROUTED_EXPERT_USED 10u
+
 typedef struct ds4_gpu_stream_expert_table {
     const void *model_map;
     uint64_t    model_size;

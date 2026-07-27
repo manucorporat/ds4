@@ -507,7 +507,13 @@ static int g_initialized;
 static int g_quality_mode;
 static int g_tensor_matmul_suppressed;
 static int g_mpp_invalid_env_reported;
-#define DS4_METAL_MAX_ROUTED_EXPERT_USED 8
+/* Upper bound on top-k routed experts per token, across every architecture that
+ * shares the MoE dispatch and streaming expert cache. GLM/DeepSeek route top-8;
+ * Laguna S 2.1 routes top-10 (DS4_SHAPE_LAGUNA_S21.n_expert_used), so this is
+ * sized for the largest consumer. It bounds a large number of stack arrays --
+ * grep this symbol before changing it, and note that the pread task array is
+ * three entries per selected expert (gate/up/down). */
+#define DS4_METAL_MAX_ROUTED_EXPERT_USED ((int)DS4_GPU_MAX_ROUTED_EXPERT_USED)
 static int32_t g_routed_moe_selected_override[DS4_METAL_MAX_ROUTED_EXPERT_USED];
 static uint32_t g_routed_moe_selected_override_n;
 static int g_moe_selected_trace_record_initialized;
@@ -27764,6 +27770,11 @@ static int ds4_gpu_encode_mul_mv_id_sum6(
         NSUInteger                  add_in_off,
         NSUInteger                  threadgroup_bytes,
         NSUInteger                  nsg) {
+    /* The literal 8 here is this kernel's own fanout limit, deliberately NOT
+     * DS4_METAL_MAX_ROUTED_EXPERT_USED: it is reached only from
+     * ds4_gpu_routed_moe_{one,batch}_tensor (the DeepSeek V4 path, top-6/top-8),
+     * never from the glm_/laguna_ entry points. Raising the shared macro to 10
+     * for Laguna must not silently imply this kernel grew with it. */
     if (!cb || !pipeline || !args || !src0 || !src1 || !dst || !ids ||
         args->ne00 <= 0 || args->ne01 <= 0 ||
         args->nei0 <= 0 || args->nei0 > 8 || args->nei1 <= 0) {
@@ -34716,20 +34727,23 @@ int ds4_gpu_glm_routed_moe_one_tensor(
             (stream_addr_q2 || stream_addr_q4) &&
             layer_index < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER &&
             n_total_expert <= DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT &&
-            n_expert <= 8u &&
+            n_expert <= (uint32_t)DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED &&
             ds4_gpu_stream_expert_cache_configured_budget() >= n_expert &&
             ds4_gpu_stream_expert_cache_note_expert_size(gate_expert_bytes,
                                                          down_expert_bytes) &&
             ds4_gpu_stream_expert_cache_effective_cap(layer_index,
                                                       n_total_expert,
                                                       n_expert) != 0;
-        int32_t stream_selected_ids[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        ds4_gpu_stream_expert_cache_entry *stream_entries[8] = {
-            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
-        };
-        uint64_t stream_gate_abs_offsets[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        uint64_t stream_up_abs_offsets[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        uint64_t stream_down_abs_offsets[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        int32_t stream_selected_ids[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED] =
+            {0};
+        ds4_gpu_stream_expert_cache_entry
+            *stream_entries[DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED] = {NULL};
+        uint64_t stream_gate_abs_offsets
+            [DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED] = {0};
+        uint64_t stream_up_abs_offsets
+            [DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED] = {0};
+        uint64_t stream_down_abs_offsets
+            [DS4_METAL_STREAM_EXPERT_CACHE_MAX_SELECTED] = {0};
         uint32_t stream_missing_mask = 0;
         uint32_t stream_entry_count = 0;
         uint32_t stream_resident_mask = 0;

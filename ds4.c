@@ -6618,7 +6618,7 @@ static bool glm_stream_expert_cache_addr_layout_supported(
         !l->ffn_up_exps ||
         !l->ffn_down_exps ||
         DS4_N_EXPERT_USED == 0 ||
-        DS4_N_EXPERT_USED > 8 ||
+        DS4_N_EXPERT_USED > DS4_GPU_MAX_ROUTED_EXPERT_USED ||
         DS4_N_EXPERT < 128 ||
         glm_graph_env_present("DS4_ROCM_GLM_DISABLE_STREAMING_EXPERT_CACHE",
                               "DS4_METAL_GLM_DISABLE_STREAMING_EXPERT_CACHE")) {
@@ -6670,7 +6670,7 @@ static bool glm_stream_selected_expert_cache_supported(
         !l->ffn_up_exps ||
         !l->ffn_down_exps ||
         DS4_N_EXPERT_USED == 0 ||
-        DS4_N_EXPERT_USED > 8 ||
+        DS4_N_EXPERT_USED > DS4_GPU_MAX_ROUTED_EXPERT_USED ||
         DS4_N_EXPERT < 128 ||
         glm_graph_env_present("DS4_ROCM_MOE_WRITE_CLAMPED_ACT",
                               "DS4_METAL_MOE_WRITE_CLAMPED_ACT") ||
@@ -21002,7 +21002,7 @@ static bool metal_graph_streaming_expert_cache_seed_layer_expected(
         layer->ffn_up_exps->type == DS4_TENSOR_IQ2_XXS &&
         layer->ffn_down_exps->type == DS4_TENSOR_IQ2_XXS &&
         DS4_N_EXPERT_USED != 0 &&
-        DS4_N_EXPERT_USED <= 8 &&
+        DS4_N_EXPERT_USED <= DS4_GPU_MAX_ROUTED_EXPERT_USED &&
         DS4_N_EXPERT >= 128 &&
         !glm_graph_env_present("DS4_ROCM_GLM_DISABLE_STREAMING_EXPERT_CACHE",
                                "DS4_METAL_GLM_DISABLE_STREAMING_EXPERT_CACHE")) {
@@ -21013,7 +21013,7 @@ static bool metal_graph_streaming_expert_cache_seed_layer_expected(
         layer->ffn_gate_exps->type != layer->ffn_up_exps->type ||
         layer->ffn_gate_exps->type != layer->ffn_down_exps->type ||
         DS4_N_EXPERT_USED == 0 ||
-        DS4_N_EXPERT_USED > 8 ||
+        DS4_N_EXPERT_USED > DS4_GPU_MAX_ROUTED_EXPERT_USED ||
         DS4_N_EXPERT < 128 ||
         glm_graph_env_present("DS4_ROCM_GLM_DISABLE_STREAMING_EXPERT_CACHE",
                               "DS4_METAL_GLM_DISABLE_STREAMING_EXPERT_CACHE")) {
