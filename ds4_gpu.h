@@ -192,6 +192,12 @@ int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
         const ds4_gpu_stream_expert_table *table,
         const ds4_gpu_tensor              *selected,
         uint32_t                           n_selected);
+/* Same, for a caller that has already waited on the selected-readback event
+ * and still holds a live command buffer. Skips the internal queue drain. */
+int ds4_gpu_glm_stream_expert_cache_begin_selected_load_synced_tensor(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor              *selected,
+        uint32_t                           n_selected);
 #ifdef __APPLE__
 /* The async selected-load worker registers itself so Metal cache paths never
  * wait on command buffers from that thread (they fail the load instead and

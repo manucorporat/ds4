@@ -49340,6 +49340,33 @@ static bool laguna_graph_stream_map_output(
     return ok;
 }
 
+/*
+ * One token's shared expert, for the Q8_0 recipe. Split out so the streaming
+ * path can encode it before waiting on the router: it consumes ffn_norm and
+ * produces shared_out, independently of anything the routed experts do.
+ */
+static bool laguna_graph_encode_shared_expert(
+        ds4_laguna_gpu_graph    *g,
+        const ds4_model         *model,
+        const ds4_layer_weights *l) {
+    if (!ds4_gpu_shared_mid_swiglu_q8_0_tensor(g->ffn_mid,
+                                               model->map,
+                                               model->size,
+                                               l->ffn_gate_shexp->abs_offset,
+                                               l->ffn_up_shexp->abs_offset,
+                                               DS4_N_EMBD,
+                                               DS4_N_FF_SHARED,
+                                               g->ffn_norm,
+                                               0.0f)) {
+        return false;
+    }
+    return laguna_graph_matmul(g->shared_out,
+                               model,
+                               l->ffn_down_shexp,
+                               g->ffn_mid,
+                               1);
+}
+
 static bool laguna_graph_forward_token(
         ds4_laguna_gpu_graph *g,
         const ds4_model      *model,
@@ -49645,7 +49672,57 @@ static bool laguna_graph_forward_token(
              * begin_selected_load ends the command buffer as part of the
              * readback, hence the reopen.
              */
-            if (ok && g->ssd_streaming) {
+            /*
+             * The routed experts cannot be named until the router has run on
+             * the GPU, so some CPU-side wait is unavoidable here. What is
+             * avoidable is waiting for the whole command buffer.
+             *
+             * ds4_gpu_signal_selected_readback_ready encodes a shared-event
+             * signal immediately after the router select, and
+             * ds4_gpu_commit_and_wait_selected_readback commits and blocks on
+             * just that event, handing back a fresh command buffer without
+             * waiting for the rest to retire. Measured at 4.28 ms/layer for a
+             * full drain against ~47 layers a token, this is the dominant
+             * cost of streaming decode once the window churn is gone.
+             *
+             * The shared expert is encoded in between. It reads ffn_norm and
+             * writes ffn_mid/shared_out, so it depends on nothing the router
+             * produces, and putting it before the wait means it is in flight
+             * on the GPU while the CPU is blocked -- the only compute in this
+             * layer available to overlap.
+             */
+            const bool stream_overlap =
+                ok && g->ssd_streaming &&
+                l->ffn_gate_shexp->type != DS4_TENSOR_Q4_K;
+            uint64_t selected_event = 0;
+            if (stream_overlap) {
+                ok = ds4_gpu_signal_selected_readback_ready(&selected_event) != 0;
+                if (ok) {
+                    ok = laguna_graph_encode_shared_expert(g, model, l);
+                }
+                if (ok) {
+                    ok = ds4_gpu_commit_and_wait_selected_readback(
+                            selected_event,
+                            "laguna selected-id shared-overlap") != 0;
+                }
+                if (ok) {
+                    const ds4_gpu_stream_expert_table table =
+                        graph_stream_expert_table_make(model,
+                                                       l,
+                                                       il,
+                                                       gate_expert_bytes,
+                                                       down_expert_bytes);
+                    ok = ds4_gpu_glm_stream_expert_cache_begin_selected_load_synced_tensor(
+                            &table,
+                            g->router_selected,
+                            DS4_N_EXPERT_USED) != 0;
+                }
+                if (!ok) {
+                    fprintf(stderr,
+                            "ds4: Laguna SSD expert prefetch failed at layer %u\n",
+                            il);
+                }
+            } else if (ok && g->ssd_streaming) {
                 const ds4_gpu_stream_expert_table table =
                     graph_stream_expert_table_make(model,
                                                    l,
@@ -49746,24 +49823,8 @@ static bool laguna_graph_forward_token(
                         il,
                         g->ffn_norm,
                         /* force_resident */ !g->ssd_streaming) != 0;
-                if (ok) {
-                    ok = ds4_gpu_shared_mid_swiglu_q8_0_tensor(
-                            g->ffn_mid,
-                            model->map,
-                            model->size,
-                            l->ffn_gate_shexp->abs_offset,
-                            l->ffn_up_shexp->abs_offset,
-                            DS4_N_EMBD,
-                            DS4_N_FF_SHARED,
-                            g->ffn_norm,
-                            0.0f) != 0;
-                }
-                if (ok) {
-                    ok = laguna_graph_matmul(g->shared_out,
-                                             model,
-                                             l->ffn_down_shexp,
-                                             g->ffn_mid,
-                                             1);
+                if (ok && !stream_overlap) {
+                    ok = laguna_graph_encode_shared_expert(g, model, l);
                 }
             }
             if (ok) {

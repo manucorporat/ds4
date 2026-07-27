@@ -14512,10 +14512,19 @@ static int ds4_gpu_glm_stream_selected_prefetch_take(
     return 1;
 }
 
-int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
+/*
+ * `needs_sync` controls whether this call is responsible for making the
+ * router's output visible to the CPU. The usual caller encodes the router and
+ * comes straight here, so it must drain the queue itself. A caller that has
+ * already waited on the selected-readback shared event -- which costs only the
+ * router's own latency instead of a full command-buffer round trip -- passes
+ * 0, and must have a live command buffer when it does.
+ */
+static int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor_impl(
         const ds4_gpu_stream_expert_table *table,
         const ds4_gpu_tensor              *selected,
-        uint32_t                           n_selected) {
+        uint32_t                           n_selected,
+        int                                needs_sync) {
     g_glm_stream_selected_prefetch.active = 0;
     if (!g_ssd_streaming_mode ||
         getenv("DS4_METAL_DISABLE_GLM_STREAMING_EXPERT_EARLY_LOAD") != NULL) {
@@ -14532,7 +14541,7 @@ int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
     double selected_sync_ms = 0.0;
     double selected_copy_ms = 0.0;
     double selected_bind_ms = 0.0;
-    const int had_batch = g_batch_cb != nil;
+    const int had_batch = needs_sync && g_batch_cb != nil;
     if (had_batch) {
         if (ds4_gpu_end_commands() == 0) return 0;
         if (timing) {
@@ -14571,6 +14580,22 @@ int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
     }
     if (had_batch && ds4_gpu_begin_commands() == 0) ok = 0;
     return ok;
+}
+
+int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor              *selected,
+        uint32_t                           n_selected) {
+    return ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor_impl(
+            table, selected, n_selected, 1);
+}
+
+int ds4_gpu_glm_stream_expert_cache_begin_selected_load_synced_tensor(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor              *selected,
+        uint32_t                           n_selected) {
+    return ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor_impl(
+            table, selected, n_selected, 0);
 }
 
 static void ds4_gpu_stream_expert_cache_clear_layer(uint32_t layer) {
