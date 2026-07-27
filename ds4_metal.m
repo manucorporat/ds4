@@ -1620,6 +1620,44 @@ static void ds4_gpu_model_views_clear(void) {
     g_model_view_count = 0;
 }
 
+/*
+ * Drop only the views belonging to one model, compacting the rest down.
+ *
+ * More than one model can be mapped at a time: a support model (MTP, DSpark,
+ * DFlash) registers its own via ds4_gpu_set_model_map_range, and
+ * ds4_gpu_wrap_model_range already keys its lookup on the map pointer. But
+ * ds4_gpu_set_model_map_spans cleared every view unconditionally, so
+ * reinstalling the main model's map destroyed the support model's views with
+ * it and the next support-model matmul failed with "not covered by mapped
+ * model views".
+ *
+ * Latent today because SSD streaming -- the only caller that reinstalls spans
+ * repeatedly -- refuses support models outright. It stops being latent the
+ * moment those two are allowed together.
+ */
+static void ds4_gpu_model_views_clear_for_map(const void *model_map,
+                                              uint64_t    model_size) {
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < g_model_view_count; i++) {
+        const int is_target = g_model_views[i].model_map == model_map &&
+                              g_model_views[i].model_size == model_size;
+        if (is_target) {
+            g_model_views[i].buffer = nil;
+            continue;
+        }
+        if (out != i) g_model_views[out] = g_model_views[i];
+        out++;
+    }
+    for (uint32_t i = out; i < g_model_view_count; i++) {
+        g_model_views[i].buffer = nil;
+        g_model_views[i].model_map = NULL;
+        g_model_views[i].model_size = 0;
+        g_model_views[i].model_offset = 0;
+        g_model_views[i].bytes = 0;
+    }
+    g_model_view_count = out;
+}
+
 static void ds4_gpu_model_residency_clear(void) {
 #if TARGET_OS_OSX
     if (@available(macOS 15.0, *)) {
@@ -10392,7 +10430,7 @@ int ds4_gpu_set_model_map_spans(
         max_tensor_bytes = ds4_gpu_effective_model_max_tensor_bytes(model_size, max_tensor_bytes);
 
         ds4_gpu_model_residency_clear();
-        ds4_gpu_model_views_clear();
+        ds4_gpu_model_views_clear_for_map(model_map, model_size);
 
         uint64_t mapped_total = 0;
         uint64_t first_offset = UINT64_MAX;
@@ -10400,7 +10438,7 @@ int ds4_gpu_set_model_map_spans(
             if (offsets[i] > model_size || sizes[i] == 0 || sizes[i] > model_size - offsets[i]) {
                 fprintf(stderr, "ds4: Metal model span %u is outside the GGUF mapping\n", i);
                 ds4_gpu_model_residency_clear();
-                ds4_gpu_model_views_clear();
+                ds4_gpu_model_views_clear_for_map(model_map, model_size);
                 return 0;
             }
             if (offsets[i] < first_offset) first_offset = offsets[i];
@@ -10414,13 +10452,13 @@ int ds4_gpu_set_model_map_spans(
                                               true,
                                               &mapped_total)) {
                 ds4_gpu_model_residency_clear();
-                ds4_gpu_model_views_clear();
+                ds4_gpu_model_views_clear_for_map(model_map, model_size);
                 return 0;
             }
         }
         if (!ds4_gpu_finish_model_views(t0, mapped_total, first_offset)) {
             ds4_gpu_model_residency_clear();
-            ds4_gpu_model_views_clear();
+            ds4_gpu_model_views_clear_for_map(model_map, model_size);
             return 0;
         }
         g_model_map_ptr = model_map;
