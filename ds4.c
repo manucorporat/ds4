@@ -47756,6 +47756,15 @@ typedef struct {
     ds4_gpu_tensor *key_cache[DS4_MAX_LAYER];
     ds4_gpu_tensor *value_cache[DS4_MAX_LAYER];
     uint32_t cache_cap[DS4_MAX_LAYER];
+
+    /* SSD expert streaming. When set, the routed-MoE call sites stop passing
+     * force_resident and the per-layer model-map windowing below becomes
+     * mandatory: under --ssd-streaming the engine installs only the token
+     * embedding at startup (see the "restricted to token embedding" path in
+     * ds4_engine_open), so every other tensor this graph touches must be
+     * mapped by the graph itself before ds4_gpu_wrap_model_range sees it.
+     * Mirrors ds4_glm_gpu_graph::ssd_streaming. */
+    bool ssd_streaming;
 } ds4_laguna_gpu_graph;
 
 static void laguna_graph_free(ds4_laguna_gpu_graph *g) {
@@ -47810,13 +47819,16 @@ static void laguna_graph_free(ds4_laguna_gpu_graph *g) {
     memset(g, 0, sizeof(*g));
 }
 
-static bool laguna_graph_alloc(ds4_laguna_gpu_graph *g, uint32_t ctx_size) {
+static bool laguna_graph_alloc(ds4_laguna_gpu_graph *g,
+                               uint32_t              ctx_size,
+                               bool                  ssd_streaming) {
     if (!g || ctx_size == 0 || ctx_size > DS4_CONTEXT_LENGTH ||
         DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_LAGUNA) {
         return false;
     }
     memset(g, 0, sizeof(*g));
     g->ctx_size = ctx_size;
+    g->ssd_streaming = ssd_streaming;
     g->prefill_cap = ctx_size < 16384u ? ctx_size : 16384u;
 
     const uint64_t f32 = sizeof(float);
@@ -48404,7 +48416,7 @@ static bool laguna_graph_routed_moe_decode_rows(
                 DS4_N_EXPERT_USED,
                 layer,
                 x,
-                true);
+                /* force_resident */ !g->ssd_streaming);
         ds4_gpu_tensor_free(x);
         ds4_gpu_tensor_free(weights);
         ds4_gpu_tensor_free(selected);
@@ -49403,7 +49415,7 @@ static bool laguna_graph_forward_token(
                         DS4_N_EXPERT_USED,
                         il,
                         g->ffn_norm,
-                        true) != 0;
+                        /* force_resident */ !g->ssd_streaming) != 0;
                 if (ok) {
                     ok = ds4_gpu_shared_mid_swiglu_q8_0_tensor(
                             g->ffn_mid,
@@ -50006,7 +50018,7 @@ static bool laguna_graph_forward_batch(
                             g->ffn_norm,
                             n_tokens,
                             DS4_N_EXPERT_USED * DS4_N_FF_EXP,
-                            true) != 0;
+                            /* force_resident */ !g->ssd_streaming) != 0;
                 }
             }
             const bool exact_q8_shared =
@@ -50225,6 +50237,7 @@ static int generate_laguna_metal_argmax(
         const token_vec   *prompt,
         int                n_predict,
         int                ctx_size,
+        bool               ssd_streaming,
         ds4_token_emit_fn  emit,
         ds4_generation_done_fn done,
         void              *emit_ud,
@@ -50235,7 +50248,7 @@ static int generate_laguna_metal_argmax(
         return 1;
     }
     ds4_laguna_gpu_graph g;
-    if (!laguna_graph_alloc(&g, (uint32_t)ctx_size)) return 1;
+    if (!laguna_graph_alloc(&g, (uint32_t)ctx_size, ssd_streaming)) return 1;
     float *logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
     bool ok = true;
     const double prefill_t0 = now_sec();
@@ -50368,6 +50381,7 @@ static int generate_metal_graph_raw_swa(
                                             prompt,
                                             n_predict,
                                             ctx_size,
+                                            ssd_streaming,
                                             emit,
                                             done,
                                             emit_ud,
@@ -59481,12 +59495,25 @@ static int ds4_engine_open_internal(ds4_engine **out,
             *out = NULL;
             return 1;
         }
-        if (e->ssd_streaming) {
+        /*
+         * Laguna SSD expert streaming is under construction. It is gated
+         * behind DS4_LAGUNA_ENABLE_SSD_STREAMING rather than simply refused,
+         * so the path can be exercised and instrumented before the guard is
+         * lifted for good. Everything reachable through this escape hatch is
+         * expected to be incomplete; do not point it at anything that matters.
+         */
+        if (e->ssd_streaming &&
+            getenv("DS4_LAGUNA_ENABLE_SSD_STREAMING") == NULL) {
             fprintf(stderr,
                     "ds4: --ssd-streaming is not implemented for Laguna S 2.1 yet\n");
             ds4_engine_close(e);
             *out = NULL;
             return 1;
+        }
+        if (e->ssd_streaming) {
+            fprintf(stderr,
+                    "ds4: WARNING: Laguna --ssd-streaming is experimental and "
+                    "incomplete (DS4_LAGUNA_ENABLE_SSD_STREAMING is set)\n");
         }
         if (load_slice || opt->distributed.role != DS4_DISTRIBUTED_NONE ||
             opt->tp.role != DS4_TP_NONE || gpu_cfg) {
@@ -60757,7 +60784,8 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     s->engine = e;
     s->ctx_size = ctx_size;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LAGUNA) {
-        if (!laguna_graph_alloc(&s->laguna_graph, (uint32_t)ctx_size)) {
+        if (!laguna_graph_alloc(&s->laguna_graph, (uint32_t)ctx_size,
+                                e->ssd_streaming)) {
             free(s);
             return 1;
         }

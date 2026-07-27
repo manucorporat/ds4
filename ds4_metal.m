@@ -507,12 +507,10 @@ static int g_initialized;
 static int g_quality_mode;
 static int g_tensor_matmul_suppressed;
 static int g_mpp_invalid_env_reported;
-/* Upper bound on top-k routed experts per token, across every architecture that
- * shares the MoE dispatch and streaming expert cache. GLM/DeepSeek route top-8;
- * Laguna S 2.1 routes top-10 (DS4_SHAPE_LAGUNA_S21.n_expert_used), so this is
- * sized for the largest consumer. It bounds a large number of stack arrays --
- * grep this symbol before changing it, and note that the pread task array is
- * three entries per selected expert (gate/up/down). */
+/* Metal-side spelling of the shared cap declared in ds4_gpu.h. It bounds a
+ * large number of stack arrays below -- grep this symbol before changing it,
+ * and note that the pread task array is three entries per selected expert
+ * (gate/up/down). */
 #define DS4_METAL_MAX_ROUTED_EXPERT_USED ((int)DS4_GPU_MAX_ROUTED_EXPERT_USED)
 static int32_t g_routed_moe_selected_override[DS4_METAL_MAX_ROUTED_EXPERT_USED];
 static uint32_t g_routed_moe_selected_override_n;
